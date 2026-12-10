@@ -1,0 +1,7 @@
+baseURL = "https://quocthangx.github.io/livros-praticos/"
+locale = "pt-BR"
+title = "Livros Práticos"
+defaultContentLanguage = "pt"
+
+[params]
+  description = "Estante digital: ebooks práticos em português (Brasil) sobre renda extra, vendas online, TikTok Shop, fotografia de produto e moda masculina — e um romance em inglês no Kindle."
