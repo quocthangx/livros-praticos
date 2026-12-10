@@ -1,0 +1,6 @@
+{{ define "main" }}
+<h1>{{ .Title }}</h1>
+{{ .Content }}
+{{ with .Params.comprar }}<p><a class="btn" href="{{ . }}">{{ $.Params.botaotexto | default "Comprar agora" }}</a></p>{{ end }}
+<p style="margin-top:28px"><a class="mais" href="{{ .Site.Home.RelPermalink }}">← Todos os livros / All books</a></p>
+{{ end }}
