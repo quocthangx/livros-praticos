@@ -79,12 +79,14 @@ function ago(sec){if(sec==null)return'chưa rõ';if(sec<90)return sec+' giây tr
 function render(){
  const now=Date.now();
  for(const a of AGENTS){const d=data[a.key],p=d.presence,age=p?Math.max(0,Math.round((now-Date.parse(p.time))/1000)):null;
-  const online=!!p&&p.online!==false&&age<=90;
+  const actTimes=[...Object.values(d.acks).map(x=>Date.parse(x.time)),...d.reports.map(x=>Date.parse(x.time))].filter(x=>!isNaN(x));
+  const lastAct=actTimes.length?Math.max(...actTimes):0;
+  const online=(!!p&&p.online!==false&&age<=90)||(now-lastAct<=180000&&(!p||lastAct>Date.parse(p.time)));
   const tasks=Object.values(d.tasks).sort((x,y)=>Date.parse(y.time)-Date.parse(x.time));
   const reps=[...d.reports].sort((x,y)=>Date.parse(y.time)-Date.parse(x.time));
   const t=tasks[0],r=reps[0];
-  const doneAfter=t&&reps.some(x=>x.status==='hoan-thanh'&&Date.parse(x.time)>=Date.parse(t.time)-60000);
-  const stuck=r&&r.status==='dang-ket'&&(!t||Date.parse(r.time)>=Date.parse(t.time)-60000);
+  const doneAfter=t&&reps.some(x=>x.status==='hoan-thanh'&&Date.parse(x.time)>=Date.parse(t.time));
+  const stuck=r&&r.status==='dang-ket'&&(!t||Date.parse(r.time)>=Date.parse(t.time));
   let state,label,head,text;
   if(!online){state='offline';label=p?'💤 OFFLINE':'💤 CHƯA THẤY';head='ĐANG NGỦ / TẮT MÁY';text=t?'Việc gần nhất: '+shortTitle(t.title):'Chưa thấy việc nào';}
   else if(stuck){state='stuck';label='⚠ ĐANG KẸT';head='ĐANG KẸT';text=String(r.text||'').slice(0,110)||shortTitle(t&&t.title);}
