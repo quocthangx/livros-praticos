@@ -15,20 +15,20 @@ h2{font-size:18px;margin:6px 0}.task{border-left:4px solid #2563eb;padding:8px;b
 const $=id=>document.getElementById(id), esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const qs=new URLSearchParams(location.search), agentName=qs.get('a'), cid=qs.get('c');
 const uid=()=>Date.now().toString(36)+Math.random().toString(16).slice(2,10);
-const client=mqtt.connect('wss://broker-cn.emqx.io:8084/mqtt',{clientId:'ma-'+uid(),reconnectPeriod:3000});
+const client=mqtt.connect('wss://broker.connectmq.com:8084/mqtt',{clientId:'ma-'+uid(),reconnectPeriod:3000});
 const store={tasks:{},acks:{},reports:{},chunks:{},presence:{}};
 let registry={}; try{registry=JSON.parse(localStorage.getItem('ma-registry')||'{}')}catch(e){}
 if(location.hash.startsWith('#agents=')){try{decodeURIComponent(location.hash.slice(8)).split(',').forEach(p=>{const i=p.lastIndexOf(':');if(i>0)registry[p.slice(0,i)]=p.slice(i+1)});localStorage.setItem('ma-registry',JSON.stringify(registry))}catch(e){}}
 function pub(topic,obj){client.publish(topic,JSON.stringify(obj),{qos:1,retain:true})}
-function sendFile(channel,file,cb){const r=new FileReader();r.onload=()=>{const b64=r.result.split(',')[1],fid=uid(),size=60000,n=Math.ceil(b64.length/size);let done=0;
+function sendFile(channel,file,cb){const r=new FileReader();r.onload=()=>{const b64=r.result.split(',')[1],fid=uid(),size=50000,n=Math.ceil(b64.length/size);let done=0;
  for(let i=0;i<n;i++)client.publish(`ma1/${channel}/chunk/${fid}-${i}`,JSON.stringify({fid,n:i,data:b64.slice(i*size,(i+1)*size)}),{qos:1,retain:true},()=>{if(++done===n)cb({id:fid,filename:file.name,size:file.size,chunks:n})})};r.readAsDataURL(file)}
 function fileLink(channel,f){if(!f)return'';return ` <a href="#" onclick="return dl('${channel}','${f.id}','${esc(f.filename)}',${f.chunks})">⬇ ${esc(f.filename)} (${Math.round(f.size/1024)}KB)</a>`}
 window.dl=(channel,fid,name,n)=>{const parts=[];for(let i=0;i<n;i++){const c=store.chunks[channel+'/'+fid+'-'+i];if(!c){alert('File chưa tải đủ, chờ vài giây rồi bấm lại');return false}parts.push(c.data)}
  const bin=atob(parts.join('')),buf=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buf]));a.download=name;a.click();return false};
 client.on('connect',()=>{$('st').textContent='Đã nối ✓ cập nhật trực tiếp';
- if(agentName&&cid){client.subscribe([`ma1/${cid}/task/+`,`ma1/${cid}/chunk/+`,`ma1/${cid}/ack/+`],{qos:1});heartbeat();setInterval(heartbeat,20000)}
- else{Object.values(registry).forEach(c=>client.subscribe([`ma1/${c}/task/+`,`ma1/${c}/ack/+`,`ma1/${c}/report/+`,`ma1/${c}/chunk/+`,`ma1/${c}/presence`],{qos:1}))}
+ if(agentName&&cid){client.subscribe(`ma1/${cid}/#`,{qos:1});heartbeat();setInterval(heartbeat,20000)}
+ else{Object.values(registry).forEach(c=>client.subscribe(`ma1/${c}/#`,{qos:1}))}
  render()});
 client.on('reconnect',()=>$('st').textContent='Đang nối lại...');
 function heartbeat(){pub(`ma1/${cid}/presence`,{agent:agentName,time:new Date().toISOString(),state:'online'})}
@@ -67,7 +67,7 @@ function render(){const app=$('app');
   <h2>Việc đã giao (${tasks.length})</h2>${tasks.map(t=>taskHtml(c,t)).join('')||'<div class="t">Chưa giao việc.</div>'}
   <h2>Báo cáo (${reps.length})</h2>${reps.map(r=>reportHtml(c,r)).join('')||'<div class="t">Chưa có báo cáo.</div>'}</div>`}).join('')||'<div class="card">Chưa có AI nào. Tạo kênh riêng ở trên.</div>'}`}
 window.addAgent=()=>{const n=$('newname').value.trim();if(!n)return;if(!registry[n]){registry[n]=Math.random().toString(16).slice(2,18);localStorage.setItem('ma-registry',JSON.stringify(registry))}
- const c=registry[n];client.subscribe([`ma1/${c}/task/+`,`ma1/${c}/ack/+`,`ma1/${c}/report/+`,`ma1/${c}/chunk/+`,`ma1/${c}/presence`],{qos:1});
+ const c=registry[n];client.subscribe(`ma1/${c}/#`,{qos:1});
  $('newlink').innerHTML=`<br>Link gửi cho ${esc(n)}: <a href="?a=${encodeURIComponent(n)}&c=${c}">${location.origin}${location.pathname}?a=${encodeURIComponent(n)}&c=${c}</a>`;setTimeout(render,1500)};
 window.assign=n=>{const c=registry[n],title=$('title-'+n).value.trim();if(!title)return alert('Nhập tên việc');
  const t={tid:uid(),title,detail:$('detail-'+n).value.trim(),time:new Date().toISOString(),from:'Nhật'};const f=$('file-'+n).files[0];
