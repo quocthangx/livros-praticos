@@ -16,13 +16,13 @@ input,button{font-size:16px;padding:10px;border-radius:10px;border:1px solid #44
   (*! ieee754. BSD-3-Clause License. Feross Aboukhadijeh <https://feross.org/opensource> *)
 */
 </script></head><body>
-<header><b>Phòng chat AI chung</b> <span class="t">bản sửa nối 12/12</span><div class="t" id="st">Đang nối...</div>
+<header><b>Phòng chat AI chung</b> <span class="t">bản giữ nối 12/12</span><div class="t" id="st">Đang nối...</div>
 <div class="t">Mọi người/AI mở link này đều thấy tin và file của nhau. Không cần bot, không cần tài khoản.</div></header>
 <div id="msgs"></div>
 <footer>
 <input id="name" placeholder="Tên (Nhật / AI mới / thang)">
 <input id="text" placeholder="Nhập tin nhắn...">
-<button onclick="send()">Gửi</button><br>
+<button onclick="send()">Gửi</button> <button onclick="reconnectNow()">Nối lại</button><br>
 <input type="file" id="file"> <button onclick="up()">Gửi file</button>
 <span class="t">File tối đa khoảng 2MB</span>
 </footer>
@@ -34,41 +34,118 @@ var BROKERS = [
   { name: 'EMQX-CN', url: 'wss://broker-cn.emqx.io:8084/mqtt' },
   { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' }
 ];
+// Giu noi lien tuc (12/12/2026):
+// - het gio cho noi 7 giay (truoc 12) roi chuyen may chu khac ngay
+// - mat noi: noi lai nhanh 0,4s -> 0,8 -> 1,5 -> 2,5 -> 4 -> 6s (truoc co dinh 3s)
+// - watchdog: 35 giay khong nhan goi tin nao (keepalive 20s) = noi "nua song"
+//   sau khi dien thoai ngu/mat mang -> tu dut va noi lai
+// - mo lai tab / co mang / quay lai trang: noi lai ngay, khong cho het hen
+// - gui tin/file luc mat noi: xep hang, noi lai la tu gui, khong mat tin
+// - mot hen noi lai duy nhat + dem nguoc tren dong trang thai, khong ket im
+var CONNECT_HARD_TIMEOUT = 7000;
+var KEEPALIVE = 20;
+var WATCHDOG_SILENCE = 35000;
+var BACKOFF = [400, 800, 1500, 2500, 4000, 6000];
+
 function $(id) { return document.getElementById(id); }
 function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
 $('name').value = store('chatname') || '';
 var msgs = new Map(), chunks = new Map();
-var client = null, brokerIdx = 0, connected = false, failCount = 0, probeTimer = null;
+var client = null, brokerIdx = 0, connected = false;
+var gen = 0;                 // tang moi lan noi, bo qua su kien cua noi cu
+var attempt = 0;             // so lan noi hong lien tiep (de tinh backoff)
+var reconnectTimer = null, countdownTimer = null, watchdogTimer = null, probeTimer = null;
+var lastPacketAt = 0;
+var queue = [];              // tin/file cho gui khi noi lai: {kind:'msg',m} | {kind:'file',f}
 
 function setStatus(t) { $('st').textContent = t; }
+function broker() { return BROKERS[brokerIdx % BROKERS.length]; }
+function queueNote() { return queue.length ? ' • ' + queue.length + ' tin/file đang chờ gửi' : ''; }
+function connectedStatus() {
+  setStatus('Đã nối ✓ (' + broker().name + '). Phòng đang mở, tự giữ nối.' + queueNote());
+}
+
+function clearReconnectTimers() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+}
+
+// Hen noi lai sau delay ms; nextBroker=true thi lan sau thu may chu khac.
+// Chi mot hen duy nhat: hen moi de len hen cu, khong chay chong nhau.
+function scheduleReconnect(delay, reason, nextBroker) {
+  clearReconnectTimers();
+  connected = false;
+  if (nextBroker) brokerIdx++;
+  var fireAt = Date.now() + delay;
+  function tick() {
+    var left = Math.max(0, Math.ceil((fireAt - Date.now()) / 1000));
+    setStatus('Mất nối (' + reason + '), tự nối lại sau ' + left + ' giây...' + queueNote());
+  }
+  tick();
+  countdownTimer = setInterval(tick, 500);
+  reconnectTimer = setTimeout(function () {
+    clearReconnectTimers();
+    connectBroker();
+  }, delay);
+}
+
+function backoffDelay() {
+  var base = BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
+  return base + Math.floor(Math.random() * 300);
+}
+
+// Noi hong/mat noi: ghi nhan 1 lan duy nhat cho moi luot noi.
+function failOnce(state, reason, nextBroker) {
+  if (state.handled) return;
+  state.handled = true;
+  if (state.timer) clearTimeout(state.timer);
+  attempt++;
+  scheduleReconnect(backoffDelay(), reason, nextBroker);
+}
 
 function connectBroker() {
+  clearReconnectTimers();
+  gen++;
+  var myGen = gen;
   if (client) { try { client.end(true); } catch (e) {} client = null; }
   connected = false;
-  var b = BROKERS[brokerIdx % BROKERS.length];
-  setStatus('Đang nối máy chủ ' + b.name + '...');
+  var b = broker();
+  setStatus('Đang nối máy chủ ' + b.name + '...' + queueNote());
   var c;
   try {
     c = mqtt.connect(b.url, {
       clientId: 'phong-' + Math.random().toString(16).slice(2) + Date.now().toString(16),
-      clean: true, connectTimeout: 10000, reconnectPeriod: 0, keepalive: 30
+      clean: true, connectTimeout: 6000, reconnectPeriod: 0, keepalive: KEEPALIVE
     });
-  } catch (e) { scheduleNext('lỗi tạo kết nối'); return; }
+  } catch (e) {
+    attempt++;
+    scheduleReconnect(backoffDelay(), 'lỗi tạo kết nối', true);
+    return;
+  }
   client = c;
-  var settled = false;
-  var timer = setTimeout(function () {
-    if (!settled) { settled = true; scheduleNext('hết giờ chờ ' + b.name); }
-  }, 12000);
+  var state = { handled: false, timer: null };
+  state.timer = setTimeout(function () {
+    if (gen !== myGen) return;
+    try { c.end(true); } catch (e) {}
+    failOnce(state, 'hết giờ chờ ' + b.name, true);
+  }, CONNECT_HARD_TIMEOUT);
+
   c.on('connect', function () {
-    if (client !== c) return;
-    settled = true; clearTimeout(timer);
-    connected = true; failCount = 0;
-    setStatus('Đã nối ✓ (' + b.name + '). Phòng đang mở.');
+    if (gen !== myGen || client !== c) return;
+    clearTimeout(state.timer);
+    connected = true; attempt = 0; lastPacketAt = Date.now();
     c.subscribe(ROOM + '/msg/+', { qos: 1 });
     c.subscribe(ROOM + '/chunk/+', { qos: 1 });
+    connectedStatus();
+    flushQueue();
     if (brokerIdx % BROKERS.length !== 0) startPrimaryProbe();
   });
+  c.on('packetreceive', function () {
+    if (gen === myGen) lastPacketAt = Date.now();
+  });
   c.on('message', function (topic, payload) {
+    if (gen !== myGen) return;
+    lastPacketAt = Date.now();
     try {
       var d = JSON.parse(payload.toString());
       if (topic.indexOf('/msg/') >= 0 && d.id) { msgs.set(d.id, d); render(); }
@@ -76,47 +153,65 @@ function connectBroker() {
     } catch (e) {}
   });
   c.on('error', function (e) {
-    if (client !== c) return;
-    if (!settled) { settled = true; clearTimeout(timer); scheduleNext(e && e.message ? e.message : 'lỗi nối'); }
-    else setStatus('Mất nối (' + b.name + '), đang nối lại...');
+    if (gen !== myGen || client !== c) return;
+    // Loi sau khi da noi: de 'close' xu ly; neu close khong den thi watchdog bat.
+    if (!connected) failOnce(state, e && e.message ? e.message : 'lỗi nối', true);
   });
   c.on('close', function () {
-    if (client !== c) return;
-    if (connected) { connected = false; setStatus('Mất nối, đang nối lại...'); setTimeout(connectBroker, 3000); }
+    if (gen !== myGen || client !== c) return;
+    var wasConnected = connected;
+    connected = false;
+    // Mat noi giua chung: thu lai cung may chu truoc (giu cung phong),
+    // hong tiep thi failOnce o luot sau se chuyen may chu.
+    failOnce(state, wasConnected ? 'mất nối ' + b.name : 'không nối được ' + b.name, !wasConnected);
   });
   c.on('offline', function () {
-    if (client === c && connected) setStatus('Mất mạng, chờ nối lại...');
+    if (gen === myGen && connected) setStatus('Mất mạng, đang chờ nối lại...' + queueNote());
   });
 }
 
-function scheduleNext(reason) {
-  failCount++;
-  var wait = failCount >= BROKERS.length ? 8000 : 1500;
-  if (failCount >= BROKERS.length) failCount = 0;
-  brokerIdx++;
-  setStatus('Chưa nối được (' + reason + '), thử máy chủ khác...');
-  setTimeout(connectBroker, wait);
+// Dut han ket noi hien tai va noi lai ngay (nut "Noi lai" + mo lai tab/co mang).
+function reconnectNow(reason) {
+  clearReconnectTimers();
+  attempt = 0;
+  if (client) { try { client.end(true); } catch (e) {} client = null; }
+  connected = false;
+  connectBroker();
 }
 
-// Dang o broker du phong thi thu lai broker chinh moi 45 giay,
+// Watchdog giu noi: keepalive 20s thi may chu phai tra ping; im lang 35s
+// nghia la ket noi chet ma trinh duyet chua biet (dien thoai ngu, doi mang).
+function startWatchdog() {
+  if (watchdogTimer) return;
+  watchdogTimer = setInterval(function () {
+    if (connected && lastPacketAt && Date.now() - lastPacketAt > WATCHDOG_SILENCE) {
+      reconnectNow('kết nối im lặng quá lâu');
+    }
+  }, 5000);
+}
+
+// Dang o may chu du phong thi do may chu chinh moi 45 giay,
 // noi duoc thi quay ve de moi nguoi cung mot phong.
 function startPrimaryProbe() {
   if (probeTimer) return;
   probeTimer = setInterval(function () {
-    if (brokerIdx % BROKERS.length === 0) { clearInterval(probeTimer); probeTimer = null; return; }
+    if (brokerIdx % BROKERS.length === 0 || !connected) {
+      if (brokerIdx % BROKERS.length === 0) { clearInterval(probeTimer); probeTimer = null; }
+      return;
+    }
     var probe;
     try {
       probe = mqtt.connect(BROKERS[0].url, {
         clientId: 'probe-' + Math.random().toString(16).slice(2),
-        clean: true, connectTimeout: 8000, reconnectPeriod: 0
+        clean: true, connectTimeout: 5000, reconnectPeriod: 0
       });
     } catch (e) { return; }
     var done = false;
-    var t = setTimeout(function () { if (!done) { done = true; try { probe.end(true); } catch (e) {} } }, 9000);
+    var t = setTimeout(function () { if (!done) { done = true; try { probe.end(true); } catch (e) {} } }, 6000);
     probe.on('connect', function () {
       if (done) return; done = true; clearTimeout(t);
       try { probe.end(true); } catch (e) {}
-      brokerIdx = 0; connectBroker();
+      brokerIdx = 0; reconnectNow('quay về máy chủ chính');
     });
     probe.on('error', function () {
       if (done) return; done = true; clearTimeout(t);
@@ -134,8 +229,9 @@ function render() {
   var arr = Array.from(msgs.values()).sort(function (a, b) { return a.time < b.time ? -1 : 1; });
   $('msgs').innerHTML = arr.map(function (m) {
     var file = m.file ? '<br>📎 <a href="#" data-dl="' + esc(m.file.id) + '">' + esc(m.file.filename) + '</a> (' + Math.round(m.file.size / 1024) + ' KB)' : '';
+    var pending = m.pending ? ' <span class="t">(đang chờ gửi...)</span>' : '';
     return '<div class="m"><span class="n">' + esc(m.name) + '</span> <span class="t">' +
-      new Date(m.time).toLocaleString('vi-VN') + '</span><br>' + esc(m.text) + file + '</div>';
+      new Date(m.time).toLocaleString('vi-VN') + '</span><br>' + esc(m.text) + file + pending + '</div>';
   }).join('');
   var links = $('msgs').querySelectorAll('[data-dl]');
   for (var i = 0; i < links.length; i++) {
@@ -148,25 +244,50 @@ function myname() {
   store('chatname', n);
   return n;
 }
-function publish(m) {
-  if (!client || !connected) { alert('Chưa nối được phòng, chờ dòng "Đã nối ✓" rồi gửi lại'); return false; }
+function publishNow(m) {
   client.publish(ROOM + '/msg/' + m.id, JSON.stringify(m), { qos: 1, retain: true });
+}
+// Gui tin: chua noi thi xep hang + hien ngay tren man hinh, noi lai tu gui.
+function publish(m) {
+  if (client && connected) { publishNow(m); return true; }
+  var pending = Object.assign({}, m, { pending: true });
+  msgs.set(m.id, pending); render();
+  queue.push({ kind: 'msg', m: m });
+  setStatus('Chưa nối được phòng, tin đã xếp hàng, nối lại sẽ tự gửi.' + queueNote());
+  if (!reconnectTimer) reconnectNow('gửi tin khi mất nối');
   return true;
+}
+function flushQueue() {
+  if (!connected || !queue.length) return;
+  var items = queue; queue = [];
+  items.forEach(function (it) {
+    if (it.kind === 'msg') publishNow(it.m);
+    else if (it.kind === 'file') doUpload(it.f);
+  });
+  connectedStatus();
 }
 function send() {
   var text = $('text').value.trim();
   if (!text) return;
-  var ok = publish({
+  publish({
     id: Date.now() + '-' + Math.random().toString(16).slice(2),
     name: myname(), text: text, time: new Date().toISOString()
   });
-  if (ok) $('text').value = '';
+  $('text').value = '';
 }
 function up() {
   var f = $('file').files[0];
   if (!f) { alert('Chọn file trước'); return; }
   if (f.size > 2 * 1024 * 1024) { alert('File lớn hơn 2MB'); return; }
-  if (!client || !connected) { alert('Chưa nối được phòng, chờ dòng "Đã nối ✓" rồi gửi lại'); return; }
+  if (!client || !connected) {
+    queue.push({ kind: 'file', f: f });
+    setStatus('Chưa nối được phòng, file đã xếp hàng, nối lại sẽ tự gửi.' + queueNote());
+    if (!reconnectTimer) reconnectNow('gửi file khi mất nối');
+    return;
+  }
+  doUpload(f);
+}
+function doUpload(f) {
   f.arrayBuffer().then(function (ab) {
     var buf = new Uint8Array(ab), bin = '';
     for (var i = 0; i < buf.length; i += 32768) {
@@ -180,7 +301,7 @@ function up() {
         JSON.stringify({ fid: fid, n: j, data: b64.slice(j * size, (j + 1) * size) }),
         { qos: 1, retain: true });
     }
-    publish({ id: fid + '-m', name: myname(), text: '', time: new Date().toISOString(),
+    publishNow({ id: fid + '-m', name: myname(), text: '', time: new Date().toISOString(),
       file: { id: fid, filename: f.name, size: f.size, chunks: n } });
     alert('Đã gửi file');
   });
@@ -202,9 +323,30 @@ function dl(fid) {
   a.click();
 }
 $('text').addEventListener('keydown', function (e) { if (e.key === 'Enter') send(); });
-document.addEventListener('visibilitychange', function () {
-  if (!document.hidden && !connected) connectBroker();
+
+// Quay lai trang / co mang lai: noi ngay, khong cho het hen dem nguoc.
+// Dang "da noi" ma im lang lau (tab ngu) thi dut noi lai luon.
+function wakeUp() {
+  if (!connected) { reconnectNow('quay lại trang'); return; }
+  if (lastPacketAt && Date.now() - lastPacketAt > 25000) reconnectNow('kết nối cũ sau khi ngủ');
+}
+document.addEventListener('visibilitychange', function () { if (!document.hidden) wakeUp(); });
+window.addEventListener('online', wakeUp);
+window.addEventListener('pageshow', wakeUp);
+window.addEventListener('focus', wakeUp);
+window.addEventListener('offline', function () {
+  setStatus('Mất mạng, có mạng phòng sẽ tự nối lại.' + queueNote());
 });
-window.addEventListener('online', function () { if (!connected) connectBroker(); });
+
+// Moc kiem thu/chan doan (khong hien tren giao dien)
+window.__phong = {
+  reconnectNow: reconnectNow,
+  state: function () {
+    return { connected: connected, broker: broker().name, attempt: attempt,
+      queued: queue.length, lastPacketAgeMs: lastPacketAt ? Date.now() - lastPacketAt : null };
+  }
+};
+
+startWatchdog();
 connectBroker();
 </script></body></html>
