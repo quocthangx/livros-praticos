@@ -72,9 +72,9 @@ var queue = [];              // tin/file cho gui khi noi lai: {kind:'msg',m} | {
 // Nang cap v4: bang doi AI + hang doi viec (du lieu that ma1/<ma-kenh>/#).
 // Ma kenh KHONG ghi cung trong trang cong khai: lay tu #agents=Ten:ma,...
 // trong link (giong van phong/bang dieu phoi) roi luu localStorage.
-var TEAM_ORDER = ['Thao', 'Muse-2', 'Tuan', 'Tien'];
-var TEAM_NAME = { 'Thao': 'Thảo', 'Muse-2': 'Muse 2', 'Tuan': 'Tuấn', 'Tien': 'Tiến' };
-var TEAM_COLOR = { 'Thao': '#f472b6', 'Muse-2': '#60a5fa', 'Tuan': '#2dd4bf', 'Tien': '#fb923c' };
+var TEAM_ORDER = ['Tuan'];
+var TEAM_NAME = { 'Tuan': 'Tuấn' };
+var TEAM_COLOR = { 'Tuan': '#2dd4bf' };
 var registry = {};
 try { registry = JSON.parse(store('ma-registry') || '{}'); } catch (e) { registry = {}; }
 if (location.hash.indexOf('#agents=') === 0) {
