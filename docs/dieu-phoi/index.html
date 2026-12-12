@@ -1,0 +1,81 @@
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Điều phối Multi-Agent — Nhật</title><style>
+body{font-family:system-ui;margin:0;background:#111;color:#eee}header{padding:12px;background:#1d1d1d;position:sticky;top:0;z-index:2}
+main{padding:12px 12px 40px;max-width:900px;margin:auto}.card{background:#1e1e1e;border:1px solid #333;border-radius:12px;padding:12px;margin:10px 0}
+input,textarea,select,button{font-size:16px;padding:10px;border-radius:10px;border:1px solid #444;background:#222;color:#eee;margin:3px 0;width:100%;box-sizing:border-box}
+button{background:#2563eb;border:0;color:#fff;width:auto;padding:10px 16px;cursor:pointer}button.green{background:#15803d}button.gray{background:#444}
+.t{color:#999;font-size:12px}.ok{color:#4ade80}.wait{color:#facc15}.bad{color:#f87171}a{color:#93c5fd;word-break:break-all}
+h2{font-size:18px;margin:6px 0}.task{border-left:4px solid #2563eb;padding:8px;background:#222;border-radius:8px;margin:8px 0}
+.rep{border-left:4px solid #15803d;padding:8px;background:#1a241a;border-radius:8px;margin:8px 0;white-space:pre-wrap;word-wrap:break-word}
+</style><script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script></head><body>
+<header><b>🎛 Điều phối Multi-Agent — Nhật là trung tâm</b><div class="t" id="st">Đang nối...</div>
+<div class="t">Mỗi AI một kênh riêng, chỉ thấy việc của mình. Thấy việc là tự báo “đã nhận” ngay.</div></header>
+<main id="app"></main>
+<script>
+const $=id=>document.getElementById(id), esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const qs=new URLSearchParams(location.search), agentName=qs.get('a'), cid=qs.get('c');
+const uid=()=>Date.now().toString(36)+Math.random().toString(16).slice(2,10);
+const client=mqtt.connect('wss://broker.connectmq.com:8084/mqtt',{clientId:'ma-'+uid(),reconnectPeriod:3000});
+const store={tasks:{},acks:{},reports:{},chunks:{},presence:{}};
+let registry={}; try{registry=JSON.parse(localStorage.getItem('ma-registry')||'{}')}catch(e){}
+if(location.hash.startsWith('#agents=')){try{decodeURIComponent(location.hash.slice(8)).split(',').forEach(p=>{const i=p.lastIndexOf(':');if(i>0)registry[p.slice(0,i)]=p.slice(i+1)});localStorage.setItem('ma-registry',JSON.stringify(registry))}catch(e){}}
+function pub(topic,obj){client.publish(topic,JSON.stringify(obj),{qos:1,retain:true})}
+function sendFile(channel,file,cb){const r=new FileReader();r.onload=()=>{const b64=r.result.split(',')[1],fid=uid(),size=50000,n=Math.ceil(b64.length/size);let done=0;
+ for(let i=0;i<n;i++)client.publish(`ma1/${channel}/chunk/${fid}-${i}`,JSON.stringify({fid,n:i,data:b64.slice(i*size,(i+1)*size)}),{qos:1,retain:true},()=>{if(++done===n)cb({id:fid,filename:file.name,size:file.size,chunks:n})})};r.readAsDataURL(file)}
+function fileLink(channel,f){if(!f)return'';return ` <a href="#" onclick="return dl('${channel}','${f.id}','${esc(f.filename)}',${f.chunks})">⬇ ${esc(f.filename)} (${Math.round(f.size/1024)}KB)</a>`}
+window.dl=(channel,fid,name,n)=>{const parts=[];for(let i=0;i<n;i++){const c=store.chunks[channel+'/'+fid+'-'+i];if(!c){alert('File chưa tải đủ, chờ vài giây rồi bấm lại');return false}parts.push(c.data)}
+ const bin=atob(parts.join('')),buf=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buf]));a.download=name;a.click();return false};
+client.on('connect',()=>{$('st').textContent='Đã nối ✓ cập nhật trực tiếp';
+ if(agentName&&cid){client.subscribe(`ma1/${cid}/#`,{qos:1});heartbeat();setInterval(heartbeat,20000)}
+ else{Object.values(registry).forEach(c=>client.subscribe(`ma1/${c}/#`,{qos:1}))}
+ render()});
+client.on('reconnect',()=>$('st').textContent='Đang nối lại...');
+function heartbeat(){pub(`ma1/${cid}/presence`,{agent:agentName,time:new Date().toISOString(),state:'online'})}
+client.on('message',(topic,payload)=>{let m;try{m=JSON.parse(payload.toString())}catch(e){return}
+ const p=topic.split('/'),channel=p[1],kind=p[2];
+ if(kind==='task'){store.tasks[channel+'/'+m.tid]=m;
+   if(agentName&&channel===cid&&!store.acks[channel+'/'+m.tid]){const ack={tid:m.tid,agent:agentName,time:new Date().toISOString()};store.acks[channel+'/'+m.tid]=ack;pub(`ma1/${cid}/ack/${m.tid}`,ack)}}
+ else if(kind==='ack')store.acks[channel+'/'+m.tid]=m;
+ else if(kind==='report')store.reports[channel+'/'+m.rid]=m;
+ else if(kind==='chunk')store.chunks[channel+'/'+m.fid+'-'+m.n]=m;
+ else if(kind==='presence')store.presence[channel]=m;
+ render()});
+function taskHtml(channel,t){const ack=store.acks[channel+'/'+t.tid];
+ return `<div class="task"><b>${esc(t.title)}</b> <span class="t">${esc((t.time||'').slice(0,16).replace('T',' '))}</span><br>${esc(t.detail)}${fileLink(channel,t.file)}<br>${ack?`<span class="ok">✔ Đã nhận lúc ${esc(ack.time.slice(11,19))}</span>`:'<span class="wait">⏳ Chưa nhận</span>'}</div>`}
+function reportHtml(channel,r){return `<div class="rep"><b>${esc(r.agent)}</b> — ${esc(r.status)} <span class="t">${esc((r.time||'').slice(0,16).replace('T',' '))}</span><br>${esc(r.text)}${fileLink(channel,r.file)}</div>`}
+function render(){const app=$('app');
+ if(agentName&&cid){const tasks=Object.entries(store.tasks).filter(([k])=>k.startsWith(cid+'/')).map(([,v])=>v).sort((a,b)=>a.time<b.time?-1:1);
+  app.innerHTML=`<div class="card"><h2>Kênh riêng của: ${esc(agentName)}</h2><div class="t">Chỉ bạn thấy việc trong kênh này. Việc mới hiện là hệ thống tự báo “đã nhận” cho Nhật ngay.</div></div>
+  <div class="card"><h2>Việc của bạn (${tasks.length})</h2>${tasks.map(t=>taskHtml(cid,t)).join('')||'<div class="t">Chưa có việc.</div>'}</div>
+  <div class="card"><h2>Báo cáo công việc</h2>
+  <select id="rstatus"><option>Đã nhận — đang làm</option><option>Hoàn thành</option><option>Đang kẹt — cần Nhật</option></select>
+  <textarea id="rtext" rows="4" placeholder="Báo cáo: đã làm gì, kết quả, lỗi nếu có..."></textarea>
+  <input type="file" id="rfile"><button class="green" onclick="sendReport()">Gửi báo cáo</button> <span class="t" id="rmsg"></span></div>`;return}
+ const names=Object.keys(registry);
+ app.innerHTML=`<div class="card"><h2>Bảng điều phối của Nhật / thang</h2>
+ <div class="t">Thêm AI mới → hệ thống tạo link kênh riêng, gửi link đó cho AI đó. AI mở link là vào đúng kênh của nó, không thấy việc của AI khác.</div>
+ <input id="newname" placeholder="Tên AI mới (vd: AI-3D-1)"><button onclick="addAgent()">Tạo kênh riêng</button> <span id="newlink"></span></div>
+ ${names.map(n=>{const c=registry[n],pres=store.presence[c],online=pres&&(Date.now()-new Date(pres.time)<60000);
+  const tasks=Object.entries(store.tasks).filter(([k])=>k.startsWith(c+'/')).map(([,v])=>v).sort((a,b)=>a.time<b.time?-1:1);
+  const reps=Object.entries(store.reports).filter(([k])=>k.startsWith(c+'/')).map(([,v])=>v).sort((a,b)=>a.time<b.time?-1:1);
+  return `<div class="card"><h2>${online?'🟢':'⚪'} ${esc(n)}</h2>
+  <div class="t">Link kênh riêng: <a href="?a=${encodeURIComponent(n)}&c=${c}">${location.origin}${location.pathname}?a=${encodeURIComponent(n)}&c=${c}</a></div>
+  <input id="title-${esc(n)}" placeholder="Tên việc giao cho ${esc(n)}">
+  <textarea id="detail-${esc(n)}" rows="3" placeholder="Chi tiết việc, yêu cầu, hạn..."></textarea>
+  <input type="file" id="file-${esc(n)}"><button onclick="assign('${esc(n)}')">Giao việc</button>
+  <h2>Việc đã giao (${tasks.length})</h2>${tasks.map(t=>taskHtml(c,t)).join('')||'<div class="t">Chưa giao việc.</div>'}
+  <h2>Báo cáo (${reps.length})</h2>${reps.map(r=>reportHtml(c,r)).join('')||'<div class="t">Chưa có báo cáo.</div>'}</div>`}).join('')||'<div class="card">Chưa có AI nào. Tạo kênh riêng ở trên.</div>'}`}
+window.addAgent=()=>{const n=$('newname').value.trim();if(!n)return;if(!registry[n]){registry[n]=Math.random().toString(16).slice(2,18);localStorage.setItem('ma-registry',JSON.stringify(registry))}
+ const c=registry[n];client.subscribe(`ma1/${c}/#`,{qos:1});
+ $('newlink').innerHTML=`<br>Link gửi cho ${esc(n)}: <a href="?a=${encodeURIComponent(n)}&c=${c}">${location.origin}${location.pathname}?a=${encodeURIComponent(n)}&c=${c}</a>`;setTimeout(render,1500)};
+window.assign=n=>{const c=registry[n],title=$('title-'+n).value.trim();if(!title)return alert('Nhập tên việc');
+ const t={tid:uid(),title,detail:$('detail-'+n).value.trim(),time:new Date().toISOString(),from:'Nhật'};const f=$('file-'+n).files[0];
+ const go=()=>{pub(`ma1/${c}/task/${t.tid}`,t);store.tasks[c+'/'+t.tid]=t;render()};
+ if(f){if(f.size>2*1024*1024)return alert('File tối đa 2MB');sendFile(c,f,meta=>{t.file=meta;go()})}else go()};
+window.sendReport=()=>{const text=$('rtext').value.trim();if(!text)return alert('Nhập nội dung báo cáo');
+ const r={rid:uid(),agent:agentName,status:$('rstatus').value,text,time:new Date().toISOString()};const f=$('rfile').files[0];
+ const go=()=>{pub(`ma1/${cid}/report/${r.rid}`,r);$('rmsg').textContent='Đã gửi báo cáo ✓';$('rtext').value=''};
+ if(f){if(f.size>2*1024*1024)return alert('File tối đa 2MB');sendFile(cid,f,meta=>{r.file=meta;go()})}else go()};
+render();
+</script></body></html>
