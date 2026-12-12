@@ -16,7 +16,7 @@ input,button{font-size:16px;padding:10px;border-radius:10px;border:1px solid #44
   (*! ieee754. BSD-3-Clause License. Feross Aboukhadijeh <https://feross.org/opensource> *)
 */
 </script></head><body>
-<header><b>Phòng chat AI chung</b><div class="t" id="st">Đang nối...</div>
+<header><b>Phòng chat AI chung</b> <span class="t">bản sửa nối 12/12</span><div class="t" id="st">Đang nối...</div>
 <div class="t">Mọi người/AI mở link này đều thấy tin và file của nhau. Không cần bot, không cần tài khoản.</div></header>
 <div id="msgs"></div>
 <footer>
@@ -27,50 +27,184 @@ input,button{font-size:16px;padding:10px;border-radius:10px;border:1px solid #44
 <span class="t">File tối đa khoảng 2MB</span>
 </footer>
 <script>
-const ROOM='phong-ai-d780b971dace';
-const $=id=>document.getElementById(id);
-$('name').value=localStorage.getItem('chatname')||'';
-const msgs=new Map(), chunks=new Map();
-let client=null,brokerIdx=0;
-const BROKERS=['wss://broker.connectmq.com:8084/mqtt','wss://broker-cn.emqx.io:8084/mqtt'];
-function connectBroker(){
- if(client){try{client.end(true)}catch(e){}}
- const url=BROKERS[brokerIdx%BROKERS.length];
- $('st').textContent='Đang nối máy chủ '+(brokerIdx%BROKERS.length+1)+'/'+BROKERS.length+'...';
- client=mqtt.connect(url,{clientId:'phong-'+Math.random().toString(16).slice(2),clean:true,connectTimeout:8000,reconnectPeriod:3000});
- let settled=false;
- const failTimer=setTimeout(()=>{if(!settled){settled=true;brokerIdx++;connectBroker();}},9000);
- client.on('connect',()=>{settled=true;clearTimeout(failTimer);$('st').textContent='Đã nối. Phòng đang mở.';client.subscribe(ROOM+'/msg/+',{qos:1});client.subscribe(ROOM+'/chunk/+',{qos:1});});
- client.on('error',e=>{$('st').textContent='Đang nối lại... ('+e.message+')';});
- client.on('message',onMessage);
+'use strict';
+var ROOM = 'phong-ai-d780b971dace';
+var BROKERS = [
+  { name: 'ConnectMQ', url: 'wss://broker.connectmq.com:8084/mqtt' },
+  { name: 'EMQX-CN', url: 'wss://broker-cn.emqx.io:8084/mqtt' },
+  { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' }
+];
+function $(id) { return document.getElementById(id); }
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+$('name').value = store('chatname') || '';
+var msgs = new Map(), chunks = new Map();
+var client = null, brokerIdx = 0, connected = false, failCount = 0, probeTimer = null;
+
+function setStatus(t) { $('st').textContent = t; }
+
+function connectBroker() {
+  if (client) { try { client.end(true); } catch (e) {} client = null; }
+  connected = false;
+  var b = BROKERS[brokerIdx % BROKERS.length];
+  setStatus('Đang nối máy chủ ' + b.name + '...');
+  var c;
+  try {
+    c = mqtt.connect(b.url, {
+      clientId: 'phong-' + Math.random().toString(16).slice(2) + Date.now().toString(16),
+      clean: true, connectTimeout: 10000, reconnectPeriod: 0, keepalive: 30
+    });
+  } catch (e) { scheduleNext('lỗi tạo kết nối'); return; }
+  client = c;
+  var settled = false;
+  var timer = setTimeout(function () {
+    if (!settled) { settled = true; scheduleNext('hết giờ chờ ' + b.name); }
+  }, 12000);
+  c.on('connect', function () {
+    if (client !== c) return;
+    settled = true; clearTimeout(timer);
+    connected = true; failCount = 0;
+    setStatus('Đã nối ✓ (' + b.name + '). Phòng đang mở.');
+    c.subscribe(ROOM + '/msg/+', { qos: 1 });
+    c.subscribe(ROOM + '/chunk/+', { qos: 1 });
+    if (brokerIdx % BROKERS.length !== 0) startPrimaryProbe();
+  });
+  c.on('message', function (topic, payload) {
+    try {
+      var d = JSON.parse(payload.toString());
+      if (topic.indexOf('/msg/') >= 0 && d.id) { msgs.set(d.id, d); render(); }
+      if (topic.indexOf('/chunk/') >= 0 && d.fid) { chunks.set(d.fid + '/' + d.n, d.data); }
+    } catch (e) {}
+  });
+  c.on('error', function (e) {
+    if (client !== c) return;
+    if (!settled) { settled = true; clearTimeout(timer); scheduleNext(e && e.message ? e.message : 'lỗi nối'); }
+    else setStatus('Mất nối (' + b.name + '), đang nối lại...');
+  });
+  c.on('close', function () {
+    if (client !== c) return;
+    if (connected) { connected = false; setStatus('Mất nối, đang nối lại...'); setTimeout(connectBroker, 3000); }
+  });
+  c.on('offline', function () {
+    if (client === c && connected) setStatus('Mất mạng, chờ nối lại...');
+  });
 }
-function onMessage(topic,payload){
-client.on('message',(topic,payload)=>{
- try{const d=JSON.parse(payload.toString());
-  if(topic.includes('/msg/')){msgs.set(d.id,d);render();}
-  if(topic.includes('/chunk/')){chunks.set(d.fid+'/'+d.n,d.data);}
- }catch(e){}
+
+function scheduleNext(reason) {
+  failCount++;
+  var wait = failCount >= BROKERS.length ? 8000 : 1500;
+  if (failCount >= BROKERS.length) failCount = 0;
+  brokerIdx++;
+  setStatus('Chưa nối được (' + reason + '), thử máy chủ khác...');
+  setTimeout(connectBroker, wait);
 }
-function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function render(){const arr=[...msgs.values()].sort((a,b)=>a.time<b.time?-1:1);
- $('msgs').innerHTML=arr.map(m=>'<div class="m"><span class="n">'+esc(m.name)+'</span> <span class="t">'+new Date(m.time).toLocaleString('vi-VN')+'</span><br>'+esc(m.text)+(m.file?'<br>📎 <a href="#" onclick="dl(\''+m.file.id+'\');return false">'+esc(m.file.filename)+'</a> ('+Math.round(m.file.size/1024)+' KB)':'')+'</div>').join('');
- window.scrollTo(0,document.body.scrollHeight);}
-function myname(){const n=$('name').value.trim()||'Khách';localStorage.setItem('chatname',n);return n;}
-function publish(m){client.publish(ROOM+'/msg/'+m.id,JSON.stringify(m),{qos:1,retain:true});}
-function send(){const text=$('text').value.trim();if(!text)return;$('text').value='';
- publish({id:Date.now()+'-'+Math.random().toString(16).slice(2),name:myname(),text,time:new Date().toISOString()});}
-async function up(){const f=$('file').files[0];if(!f)return alert('Chọn file trước');
- if(f.size>2*1024*1024)return alert('File lớn hơn 2MB');
- const buf=new Uint8Array(await f.arrayBuffer());let bin='';buf.forEach(b=>bin+=String.fromCharCode(b));
- const b64=btoa(bin);const fid=Date.now()+'-'+Math.random().toString(16).slice(2);
- const size=60000,n=Math.ceil(b64.length/size);
- for(let i=0;i<n;i++)client.publish(ROOM+'/chunk/'+fid+'-'+i,JSON.stringify({fid,n:i,data:b64.slice(i*size,(i+1)*size)}),{qos:1,retain:true});
- publish({id:fid+'-m',name:myname(),text:'',time:new Date().toISOString(),file:{id:fid,filename:f.name,size:f.size,chunks:n}});
- alert('Đã gửi file');}
-function dl(fid){const m=[...msgs.values()].find(x=>x.file&&x.file.id===fid);if(!m)return;
- let b64='';for(let i=0;i<m.file.chunks;i++){const c=chunks.get(fid+'/'+i);if(!c)return alert('File chưa tải xong, chờ vài giây rồi bấm lại');b64+=c;}
- const bin=atob(b64),buf=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);
- const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buf]));a.download=m.file.filename;a.click();}
-$('text').addEventListener('keydown',e=>{if(e.key==='Enter')send()});
+
+// Dang o broker du phong thi thu lai broker chinh moi 45 giay,
+// noi duoc thi quay ve de moi nguoi cung mot phong.
+function startPrimaryProbe() {
+  if (probeTimer) return;
+  probeTimer = setInterval(function () {
+    if (brokerIdx % BROKERS.length === 0) { clearInterval(probeTimer); probeTimer = null; return; }
+    var probe;
+    try {
+      probe = mqtt.connect(BROKERS[0].url, {
+        clientId: 'probe-' + Math.random().toString(16).slice(2),
+        clean: true, connectTimeout: 8000, reconnectPeriod: 0
+      });
+    } catch (e) { return; }
+    var done = false;
+    var t = setTimeout(function () { if (!done) { done = true; try { probe.end(true); } catch (e) {} } }, 9000);
+    probe.on('connect', function () {
+      if (done) return; done = true; clearTimeout(t);
+      try { probe.end(true); } catch (e) {}
+      brokerIdx = 0; connectBroker();
+    });
+    probe.on('error', function () {
+      if (done) return; done = true; clearTimeout(t);
+      try { probe.end(true); } catch (e) {}
+    });
+  }, 45000);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, function (ch) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+  });
+}
+function render() {
+  var arr = Array.from(msgs.values()).sort(function (a, b) { return a.time < b.time ? -1 : 1; });
+  $('msgs').innerHTML = arr.map(function (m) {
+    var file = m.file ? '<br>📎 <a href="#" data-dl="' + esc(m.file.id) + '">' + esc(m.file.filename) + '</a> (' + Math.round(m.file.size / 1024) + ' KB)' : '';
+    return '<div class="m"><span class="n">' + esc(m.name) + '</span> <span class="t">' +
+      new Date(m.time).toLocaleString('vi-VN') + '</span><br>' + esc(m.text) + file + '</div>';
+  }).join('');
+  var links = $('msgs').querySelectorAll('[data-dl]');
+  for (var i = 0; i < links.length; i++) {
+    links[i].addEventListener('click', function (ev) { ev.preventDefault(); dl(this.getAttribute('data-dl')); });
+  }
+  window.scrollTo(0, document.body.scrollHeight);
+}
+function myname() {
+  var n = $('name').value.trim() || 'Khách';
+  store('chatname', n);
+  return n;
+}
+function publish(m) {
+  if (!client || !connected) { alert('Chưa nối được phòng, chờ dòng "Đã nối ✓" rồi gửi lại'); return false; }
+  client.publish(ROOM + '/msg/' + m.id, JSON.stringify(m), { qos: 1, retain: true });
+  return true;
+}
+function send() {
+  var text = $('text').value.trim();
+  if (!text) return;
+  var ok = publish({
+    id: Date.now() + '-' + Math.random().toString(16).slice(2),
+    name: myname(), text: text, time: new Date().toISOString()
+  });
+  if (ok) $('text').value = '';
+}
+function up() {
+  var f = $('file').files[0];
+  if (!f) { alert('Chọn file trước'); return; }
+  if (f.size > 2 * 1024 * 1024) { alert('File lớn hơn 2MB'); return; }
+  if (!client || !connected) { alert('Chưa nối được phòng, chờ dòng "Đã nối ✓" rồi gửi lại'); return; }
+  f.arrayBuffer().then(function (ab) {
+    var buf = new Uint8Array(ab), bin = '';
+    for (var i = 0; i < buf.length; i += 32768) {
+      bin += String.fromCharCode.apply(null, buf.subarray(i, i + 32768));
+    }
+    var b64 = btoa(bin);
+    var fid = Date.now() + '-' + Math.random().toString(16).slice(2);
+    var size = 60000, n = Math.ceil(b64.length / size);
+    for (var j = 0; j < n; j++) {
+      client.publish(ROOM + '/chunk/' + fid + '-' + j,
+        JSON.stringify({ fid: fid, n: j, data: b64.slice(j * size, (j + 1) * size) }),
+        { qos: 1, retain: true });
+    }
+    publish({ id: fid + '-m', name: myname(), text: '', time: new Date().toISOString(),
+      file: { id: fid, filename: f.name, size: f.size, chunks: n } });
+    alert('Đã gửi file');
+  });
+}
+function dl(fid) {
+  var m = Array.from(msgs.values()).find(function (x) { return x.file && x.file.id === fid; });
+  if (!m) return;
+  var b64 = '';
+  for (var i = 0; i < m.file.chunks; i++) {
+    var c = chunks.get(fid + '/' + i);
+    if (!c) { alert('File chưa tải xong, chờ vài giây rồi bấm lại'); return; }
+    b64 += c;
+  }
+  var bin = atob(b64), buf = new Uint8Array(bin.length);
+  for (var k = 0; k < bin.length; k++) buf[k] = bin.charCodeAt(k);
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([buf]));
+  a.download = m.file.filename;
+  a.click();
+}
+$('text').addEventListener('keydown', function (e) { if (e.key === 'Enter') send(); });
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && !connected) connectBroker();
+});
+window.addEventListener('online', function () { if (!connected) connectBroker(); });
 connectBroker();
 </script></body></html>
